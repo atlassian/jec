@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -122,6 +123,15 @@ func (p *poller) fetchMessages() ([]*Message, error) {
 
 	if response.StatusCode != http.StatusOK {
 		body, _ := ioutil.ReadAll(response.Body)
+		if response.StatusCode == http.StatusUnprocessableEntity {
+			var errorResponse struct {
+				Message string `json:"message"`
+			}
+			if json.Unmarshal(body, &errorResponse) == nil &&
+				strings.HasPrefix(errorResponse.Message, "IncompatibleChannelException:") {
+				return nil, errors.New("JEC channel version should be v2!")
+			}
+		}
 		return nil, errors.Errorf("Failed to fetch messages from channel[%s], status: %s, message: %s", p.channelId, response.Status, body)
 	}
 
