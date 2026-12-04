@@ -122,7 +122,7 @@ func (p *poller) fetchMessages() ([]*Message, error) {
 
 	if response.StatusCode != http.StatusOK {
 		body, _ := ioutil.ReadAll(response.Body)
-		return nil, errors.Errorf("Failed to fetch messages from channel[%s], status: %s, message: %s", p.channelId, response.Status, body)
+		return nil, errors.Errorf("Failed to fetch messages from channel[%s], status: %s, message: %s", p.channelId, response.Status, errorMessage(body))
 	}
 
 	body, err := ioutil.ReadAll(response.Body)
@@ -137,6 +137,18 @@ func (p *poller) fetchMessages() ([]*Message, error) {
 	}
 
 	return messageResponse.Messages, nil
+}
+
+// errorMessage returns the message of an error response of the API.
+// It returns the body as it is if the body does not have a message.
+func errorMessage(body []byte) string {
+	var errorResponse struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(body, &errorResponse) == nil && errorResponse.Message != "" {
+		return errorResponse.Message
+	}
+	return string(body)
 }
 
 func (p *poller) poll() (shouldWait bool) {
