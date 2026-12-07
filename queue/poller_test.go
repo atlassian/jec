@@ -6,6 +6,7 @@ import (
 	"io/ioutil"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 
@@ -131,6 +132,26 @@ func TestFetchMessagesHTTPError(t *testing.T) {
 			assert.Equal(t, "Failed to fetch messages from channel["+poller.channelId+"], status: "+status+", message: "+tt.message, err.Error())
 		})
 	}
+}
+
+func TestFetchMessagesChannelNotFound(t *testing.T) {
+	poller := newPollerTest()
+	poller.retryer.DoFunc = func(r *retryer.Retryer, request *retryer.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusNotFound,
+			Status:     "404 Not Found",
+			Body: ioutil.NopCloser(bytes.NewBufferString(
+				`{"message":"ChannelDoesNotExistException: JEC channel does not exist!","took":0.015,"requestId":"test-request-id"}`)),
+		}, nil
+	}
+
+	messages, err := poller.fetchMessages()
+	assert.Nil(t, messages)
+	if !assert.Error(t, err) {
+		return
+	}
+	assert.Equal(t, errChannelNotFound, errors.Cause(err))
+	assert.Equal(t, "Failed to fetch messages from channel["+poller.channelId+"], status: 404 Not Found, message: ChannelDoesNotExistException: JEC channel does not exist!: channel does not exist", err.Error())
 }
 
 func TestPollLogsMessageOfFetchError(t *testing.T) {
@@ -269,7 +290,7 @@ func TestPollMaxMessage(t *testing.T) {
 	}
 
 	shouldWait := poller.poll()
-	assert.False(t, shouldWait)
+	assert.True(t, shouldWait)
 	assert.Equal(t, int(expected), submitCount)
 	assert.Equal(t, 1, deleteCallCount) // All messages submitted, so delete should be called
 }
@@ -319,7 +340,7 @@ func TestPollFetchAllMessages(t *testing.T) {
 	}
 
 	shouldWait := poller.poll()
-	assert.False(t, shouldWait)
+	assert.True(t, shouldWait)
 	assert.Equal(t, messageCount, submitCount) // All messages should be submitted
 	assert.Equal(t, 1, deleteCallCount)        // Delete should be called
 }
@@ -352,7 +373,7 @@ func TestPollMessageSubmitFail(t *testing.T) {
 
 	shouldWait := poller.poll()
 
-	assert.False(t, shouldWait)
+	assert.True(t, shouldWait)
 	assert.Equal(t, int(expected), submitCount)
 }
 
@@ -428,7 +449,7 @@ func TestPollMessageSubmitSuccess(t *testing.T) {
 
 	shouldWait := poller.poll()
 
-	assert.False(t, shouldWait)
+	assert.True(t, shouldWait)
 	assert.Equal(t, 1, deleteCallCount) // All submitted, delete should be called
 }
 
@@ -437,7 +458,7 @@ func TestPollWithDedup(t *testing.T) {
 	poller := newPollerTest()
 
 	// Pre-populate tracker with one already-processed message
-	poller.tracker.putIfAbsent("0", "handle-0")
+	poller.tracker.put("0", "handle-0")
 	poller.tracker.MarkProcessed("0")
 
 	// Fetch 3 messages, where message 0 is already processed
@@ -479,7 +500,7 @@ func TestPollWithDedup(t *testing.T) {
 
 	shouldWait := poller.poll()
 
-	assert.False(t, shouldWait)
+	assert.True(t, shouldWait)
 	assert.Equal(t, 2, submitCount) // Only 2 messages submitted (0 was skipped)
 	assert.Equal(t, 1, deleteCallCount)
 }
@@ -528,7 +549,7 @@ func TestPollAllSubmittedDeleteSuccess(t *testing.T) {
 
 	shouldWait := poller.poll()
 
-	assert.False(t, shouldWait)
+	assert.True(t, shouldWait)
 	assert.Equal(t, 3, submitCount)
 	assert.Equal(t, 1, deleteCallCount)
 	assert.Equal(t, 0, len(poller.tracker.messages)) // Registrator should be reset
@@ -574,7 +595,7 @@ func TestPollAllSubmittedDeleteFailure(t *testing.T) {
 
 	shouldWait := poller.poll()
 
-	assert.False(t, shouldWait)
+	assert.True(t, shouldWait)
 	assert.Equal(t, 1, deleteCallCount)
 	assert.Equal(t, 2, len(poller.tracker.messages)) // Registrator should NOT be reset on delete failure
 }
@@ -609,7 +630,7 @@ func TestPollPartialSubmitNoDelete(t *testing.T) {
 
 	shouldWait := poller.poll()
 
-	assert.False(t, shouldWait)
+	assert.True(t, shouldWait)
 	assert.Equal(t, 3, submitCount)
 	// Not all submitted, delete should not be called (tracker should still have messages)
 	assert.Equal(t, 3, len(poller.tracker.messages)) // All 3 are tracked, but only 2 are processed
@@ -621,6 +642,234 @@ func TestPollPartialSubmitNoDelete(t *testing.T) {
 		}
 	}
 	assert.Equal(t, 2, processedCount)
+}
+
+// mockMessagesApi serves the batches in order, one per fetch, and records the bodies of the delete requests.
+// deleteStatuses holds the status of each delete request in order; the last one is repeated.
+func mockMessagesApi(batches [][]*Message, deleteStatuses []int, deleteRequests *[]deleteMessagesRequest) func(r *retryer.Retryer, request *retryer.Request) (*http.Response, error) {
+	fetchCount := 0
+	deleteCount := 0
+	return func(r *retryer.Retryer, request *retryer.Request) (*http.Response, error) {
+		if request.Method == http.MethodDelete {
+			payload, _ := ioutil.ReadAll(request.Body)
+			deleteRequest := deleteMessagesRequest{}
+			_ = json.Unmarshal(payload, &deleteRequest)
+			*deleteRequests = append(*deleteRequests, deleteRequest)
+
+			status := deleteStatuses[len(deleteStatuses)-1]
+			if deleteCount < len(deleteStatuses) {
+				status = deleteStatuses[deleteCount]
+			}
+			deleteCount++
+			return &http.Response{
+				StatusCode: status,
+				Body:       ioutil.NopCloser(bytes.NewReader([]byte(""))),
+			}, nil
+		}
+
+		messages := batches[len(batches)-1]
+		if fetchCount < len(batches) {
+			messages = batches[fetchCount]
+		}
+		fetchCount++
+		body, _ := json.Marshal(MessageResponse{ChannelId: mockChannelId, Messages: messages})
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       ioutil.NopCloser(bytes.NewReader(body)),
+		}, nil
+	}
+}
+
+func TestPollAcknowledgesRedeliveredMessageWithNewHandle(t *testing.T) {
+
+	poller := newPollerTest()
+
+	// The acknowledgement of the first delivery fails, then the message is delivered again with a new handle.
+	var deleteRequests []deleteMessagesRequest
+	poller.retryer.DoFunc = mockMessagesApi(
+		[][]*Message{
+			{{Id: "0", ReceiptHandle: "handle-old", Body: "body"}},
+			{{Id: "0", ReceiptHandle: "handle-new", Body: "body"}},
+		},
+		[]int{http.StatusInternalServerError, http.StatusNoContent},
+		&deleteRequests,
+	)
+
+	poller.workerPool.(*MockWorkerPool).NumberOfAvailableWorkerFunc = func() int32 {
+		return 1
+	}
+
+	submitCount := 0
+	poller.workerPool.(*MockWorkerPool).SubmitFunc = func(job worker_pool.Job) (bool, error) {
+		submitCount++
+		return true, nil
+	}
+
+	poller.poll()
+	poller.poll()
+
+	assert.Equal(t, 1, submitCount) // The redelivered message is not run again
+	assert.Equal(t, 2, len(deleteRequests))
+	assert.Equal(t, []deleteMessageEntry{{MessageId: "0", MessageHandle: "handle-old"}}, deleteRequests[0].Messages)
+	assert.Equal(t, []deleteMessageEntry{{MessageId: "0", MessageHandle: "handle-new"}}, deleteRequests[1].Messages)
+	assert.Equal(t, 0, len(poller.tracker.messages))
+}
+
+// mockChannelApi answers a fetch with 404 for every channel except currentChannelId,
+// and an authenticate request with currentChannelId.
+func mockChannelApi(currentChannelId string, authenticateCount *int, fetchedUrls *[]string) func(r *retryer.Retryer, request *retryer.Request) (*http.Response, error) {
+	return func(r *retryer.Retryer, request *retryer.Request) (*http.Response, error) {
+		if strings.HasSuffix(request.URL.Path, authenticatePath) {
+			*authenticateCount++
+			body, _ := json.Marshal(authenticateResponse{ChannelId: currentChannelId})
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       ioutil.NopCloser(bytes.NewReader(body)),
+			}, nil
+		}
+
+		*fetchedUrls = append(*fetchedUrls, request.URL.Path)
+		if !strings.HasSuffix(request.URL.Path, messagesPath+currentChannelId) {
+			return &http.Response{
+				StatusCode: http.StatusNotFound,
+				Status:     "404 Not Found",
+				Body:       ioutil.NopCloser(bytes.NewReader([]byte(`{"message":"ChannelDoesNotExistException: JEC channel does not exist!"}`))),
+			}, nil
+		}
+		body, _ := json.Marshal(MessageResponse{ChannelId: currentChannelId, Messages: []*Message{}})
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       ioutil.NopCloser(bytes.NewReader(body)),
+		}, nil
+	}
+}
+
+func TestPollSwitchesToNewChannelWhenChannelDoesNotExist(t *testing.T) {
+
+	poller := newPollerTest()
+
+	poller.workerPool.(*MockWorkerPool).NumberOfAvailableWorkerFunc = func() int32 {
+		return 1
+	}
+
+	// A message of the old channel is waiting to be acknowledged
+	poller.tracker.put("0", "handle-0")
+	poller.tracker.MarkProcessed("0")
+
+	newChannelId := "newChannelId"
+	authenticateCount := 0
+	var fetchedUrls []string
+	poller.retryer.DoFunc = mockChannelApi(newChannelId, &authenticateCount, &fetchedUrls)
+
+	// The fetch finds out that the channel does not exist
+	shouldWait := poller.poll()
+
+	assert.True(t, shouldWait)
+	assert.Equal(t, 0, authenticateCount)
+	assert.Equal(t, mockChannelId, poller.ChannelId())
+
+	// The next poll only asks for the channel of the API key
+	shouldWait = poller.poll()
+
+	assert.True(t, shouldWait)
+	assert.Equal(t, 1, authenticateCount)
+	assert.Equal(t, 1, len(fetchedUrls))
+	assert.Equal(t, newChannelId, poller.ChannelId())
+	assert.Equal(t, 0, len(poller.tracker.messages)) // Messages of the old channel are forgotten
+
+	// Messages are fetched from the new channel afterwards
+	shouldWait = poller.poll()
+
+	assert.True(t, shouldWait)
+	assert.Equal(t, 1, authenticateCount)
+	assert.Equal(t, 2, len(fetchedUrls))
+	assert.True(t, strings.HasSuffix(fetchedUrls[0], messagesPath+mockChannelId))
+	assert.True(t, strings.HasSuffix(fetchedUrls[1], messagesPath+newChannelId))
+}
+
+func TestPollOnlyAsksForChannelWhileChannelDoesNotExist(t *testing.T) {
+
+	poller := newPollerTest()
+
+	poller.workerPool.(*MockWorkerPool).NumberOfAvailableWorkerFunc = func() int32 {
+		return 1
+	}
+
+	// The channel is gone and the API key has no other channel yet
+	authenticateCount := 0
+	var fetchedUrls []string
+	poller.retryer.DoFunc = func(r *retryer.Retryer, request *retryer.Request) (*http.Response, error) {
+		if strings.HasSuffix(request.URL.Path, authenticatePath) {
+			authenticateCount++
+			return nil, errors.New("authenticate error")
+		}
+		return mockChannelApi("otherChannelId", &authenticateCount, &fetchedUrls)(r, request)
+	}
+
+	poller.poll()
+	poller.poll()
+	poller.poll()
+
+	// Messages are fetched once, then only the channel is asked on each poll
+	assert.Equal(t, 1, len(fetchedUrls))
+	assert.Equal(t, 2, authenticateCount)
+	assert.Equal(t, mockChannelId, poller.ChannelId())
+}
+
+func TestPollFetchesAgainWhenChannelOfApiKeyIsTheSame(t *testing.T) {
+
+	poller := newPollerTest()
+
+	poller.workerPool.(*MockWorkerPool).NumberOfAvailableWorkerFunc = func() int32 {
+		return 1
+	}
+
+	poller.tracker.put("0", "handle-0")
+	poller.channelNotFound = true
+
+	authenticateCount := 0
+	var fetchedUrls []string
+	poller.retryer.DoFunc = mockChannelApi(mockChannelId, &authenticateCount, &fetchedUrls)
+
+	poller.poll()
+
+	assert.Equal(t, 1, authenticateCount)
+	assert.Equal(t, 0, len(fetchedUrls))
+	assert.Equal(t, mockChannelId, poller.ChannelId())
+	assert.Equal(t, 1, len(poller.tracker.messages)) // Messages of the channel are kept
+
+	poller.poll()
+
+	assert.Equal(t, 1, authenticateCount)
+	assert.Equal(t, 1, len(fetchedUrls))
+}
+
+func TestPollDoesNotRefreshChannelOnOtherErrors(t *testing.T) {
+
+	poller := newPollerTest()
+
+	poller.workerPool.(*MockWorkerPool).NumberOfAvailableWorkerFunc = func() int32 {
+		return 1
+	}
+
+	authenticateCount := 0
+	poller.retryer.DoFunc = func(r *retryer.Retryer, request *retryer.Request) (*http.Response, error) {
+		if strings.HasSuffix(request.URL.Path, authenticatePath) {
+			authenticateCount++
+		}
+		return &http.Response{
+			StatusCode: http.StatusUnprocessableEntity,
+			Status:     "422 Unprocessable Entity",
+			Body:       ioutil.NopCloser(bytes.NewReader([]byte(`{"message":"IncompatibleChannelException: JEC channel version should be V2!"}`))),
+		}, nil
+	}
+
+	poller.poll()
+	shouldWait := poller.poll()
+
+	assert.True(t, shouldWait)
+	assert.Equal(t, 0, authenticateCount)
+	assert.Equal(t, mockChannelId, poller.ChannelId())
 }
 
 // Mock Poller

@@ -21,15 +21,18 @@ func newMessageTracker() *messageTracker {
 	}
 }
 
-// putIfAbsent adds a message to the tracker if not already tracked.
-// If the message is already tracked, it does nothing.
-func (mr *messageTracker) putIfAbsent(messageId, messageHandle string) {
-	if _, exists := mr.messages[messageId]; !exists {
-		mr.messages[messageId] = &trackedMessage{
-			messageId:     messageId,
-			messageHandle: messageHandle,
-			processed:     false,
-		}
+// put adds a message to the tracker if not already tracked.
+// If the message is already tracked, it only updates its handle: a message that is delivered
+// again keeps its id but gets a new handle, and it can only be deleted with the new one.
+func (mr *messageTracker) put(messageId, messageHandle string) {
+	if msg, exists := mr.messages[messageId]; exists {
+		msg.messageHandle = messageHandle
+		return
+	}
+	mr.messages[messageId] = &trackedMessage{
+		messageId:     messageId,
+		messageHandle: messageHandle,
+		processed:     false,
 	}
 }
 

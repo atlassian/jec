@@ -85,7 +85,7 @@ func (qp *processor) Start() error {
 
 	logrus.Infof("Queue processor is starting.")
 
-	authResp, err := qp.authenticate()
+	authResp, err := authenticate(qp.configuration, qp.retryer)
 	if err != nil {
 		logrus.Errorf("Queue processor could not authenticate and will terminate.")
 		return err
@@ -150,19 +150,20 @@ func (qp *processor) Stop() error {
 	return nil
 }
 
-func (qp *processor) authenticate() (*authenticateResponse, error) {
+// authenticate returns the channel that the API key currently belongs to.
+func authenticate(configuration *conf.Configuration, r *retryer.Retryer) (*authenticateResponse, error) {
 
-	url := qp.configuration.BaseUrl + authenticatePath
+	url := configuration.BaseUrl + authenticatePath
 
 	request, err := retryer.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
 
-	request.Header.Add("Authorization", "GenieKey "+qp.configuration.ApiKey)
+	request.Header.Add("Authorization", "GenieKey "+configuration.ApiKey)
 	request.Header.Add("X-JEC-Client-Info", UserAgentHeader)
 
-	response, err := qp.retryer.Do(request)
+	response, err := r.Do(request)
 	if err != nil {
 		return nil, err
 	}
@@ -173,7 +174,7 @@ func (qp *processor) authenticate() (*authenticateResponse, error) {
 		return nil, errors.Errorf("Token could not be received from Jira Service Management, status: %s, message: %s", response.Status, body)
 	}
 
-	body, err := io.ReadAll(response.Body)
+	body, err := ioutil.ReadAll(response.Body)
 	if err != nil {
 		return nil, err
 	}

@@ -12,10 +12,10 @@ func TestNewMessageTracker(t *testing.T) {
 	assert.Equal(t, 0, len(mr.messages))
 }
 
-func TestPutIfAbsent(t *testing.T) {
+func TestPut(t *testing.T) {
 	mr := newMessageTracker()
 
-	mr.putIfAbsent("msg1", "handle1")
+	mr.put("msg1", "handle1")
 	assert.Equal(t, 1, len(mr.messages))
 	assert.NotNil(t, mr.messages["msg1"])
 	assert.Equal(t, "msg1", mr.messages["msg1"].messageId)
@@ -23,23 +23,26 @@ func TestPutIfAbsent(t *testing.T) {
 	assert.False(t, mr.messages["msg1"].processed)
 }
 
-func TestPutIfAbsentDedup(t *testing.T) {
+func TestPutUpdatesHandleAndKeepsProcessedState(t *testing.T) {
 	mr := newMessageTracker()
 
-	mr.putIfAbsent("msg1", "handle1")
-	mr.putIfAbsent("msg1", "handle2")
+	mr.put("msg1", "handle1")
+	mr.MarkProcessed("msg1")
 
-	// Second putIfAbsent should not overwrite the first
+	// The message is delivered again with a new handle
+	mr.put("msg1", "handle2")
+
 	assert.Equal(t, 1, len(mr.messages))
-	assert.Equal(t, "handle1", mr.messages["msg1"].messageHandle)
+	assert.Equal(t, "handle2", mr.messages["msg1"].messageHandle)
+	assert.True(t, mr.IsProcessed("msg1"))
 }
 
-func TestPutIfAbsentMultiple(t *testing.T) {
+func TestPutMultiple(t *testing.T) {
 	mr := newMessageTracker()
 
-	mr.putIfAbsent("msg1", "handle1")
-	mr.putIfAbsent("msg2", "handle2")
-	mr.putIfAbsent("msg3", "handle3")
+	mr.put("msg1", "handle1")
+	mr.put("msg2", "handle2")
+	mr.put("msg3", "handle3")
 
 	assert.Equal(t, 3, len(mr.messages))
 	assert.Equal(t, "msg1", mr.messages["msg1"].messageId)
@@ -50,7 +53,7 @@ func TestPutIfAbsentMultiple(t *testing.T) {
 func TestIsProcessed(t *testing.T) {
 	mr := newMessageTracker()
 
-	mr.putIfAbsent("msg1", "handle1")
+	mr.put("msg1", "handle1")
 
 	// Initially not processed
 	assert.False(t, mr.IsProcessed("msg1"))
@@ -70,8 +73,8 @@ func TestIsProcessedNonExistent(t *testing.T) {
 func TestMarkProcessed(t *testing.T) {
 	mr := newMessageTracker()
 
-	mr.putIfAbsent("msg1", "handle1")
-	mr.putIfAbsent("msg2", "handle2")
+	mr.put("msg1", "handle1")
+	mr.put("msg2", "handle2")
 
 	mr.MarkProcessed("msg1")
 
@@ -94,7 +97,7 @@ func TestAllProcessed(t *testing.T) {
 	assert.False(t, mr.AllProcessed())
 
 	// Add one message
-	mr.putIfAbsent("msg1", "handle1")
+	mr.put("msg1", "handle1")
 	assert.False(t, mr.AllProcessed())
 
 	// Mark it as processed
@@ -102,7 +105,7 @@ func TestAllProcessed(t *testing.T) {
 	assert.True(t, mr.AllProcessed())
 
 	// Add another message
-	mr.putIfAbsent("msg2", "handle2")
+	mr.put("msg2", "handle2")
 	assert.False(t, mr.AllProcessed())
 
 	// Mark it as processed
@@ -113,9 +116,9 @@ func TestAllProcessed(t *testing.T) {
 func TestProcessedEntries(t *testing.T) {
 	mr := newMessageTracker()
 
-	mr.putIfAbsent("msg1", "handle1")
-	mr.putIfAbsent("msg2", "handle2")
-	mr.putIfAbsent("msg3", "handle3")
+	mr.put("msg1", "handle1")
+	mr.put("msg2", "handle2")
+	mr.put("msg3", "handle3")
 
 	// No messages processed yet
 	entries := mr.ProcessedEntries()
@@ -149,8 +152,8 @@ func TestProcessedEntriesEmpty(t *testing.T) {
 func TestReset(t *testing.T) {
 	mr := newMessageTracker()
 
-	mr.putIfAbsent("msg1", "handle1")
-	mr.putIfAbsent("msg2", "handle2")
+	mr.put("msg1", "handle1")
+	mr.put("msg2", "handle2")
 	mr.MarkProcessed("msg1")
 
 	assert.Equal(t, 2, len(mr.messages))
@@ -175,13 +178,15 @@ func TestCompleteWorkflow(t *testing.T) {
 	mr := newMessageTracker()
 
 	// Fetch and add messages
-	mr.putIfAbsent("msg1", "handle1")
-	mr.putIfAbsent("msg2", "handle2")
-	mr.putIfAbsent("msg3", "handle3")
+	mr.put("msg1", "handle1")
+	mr.put("msg2", "handle2")
+	mr.put("msg3", "handle3")
 
 	// Dedup check - msg1 should not be added again
 	assert.False(t, mr.IsProcessed("msg1"))
-	mr.putIfAbsent("msg1", "newhandle1") // Should not overwrite
+	mr.put("msg1", "newhandle1") // Only updates the handle
+	assert.Equal(t, 3, len(mr.messages))
+	assert.Equal(t, "newhandle1", mr.messages["msg1"].messageHandle)
 
 	// Submit and mark processed
 	mr.MarkProcessed("msg1")

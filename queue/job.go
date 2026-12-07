@@ -59,7 +59,7 @@ func (j *job) Execute() error {
 		go func() {
 			start := time.Now()
 
-			err = runbook.SendResultToJsmFunc(result, j.apiKey, j.baseUrl)
+			err := runbook.SendResultToJsmFunc(result, j.apiKey, j.baseUrl)
 			if err != nil {
 				logrus.Warnf("Could not send action result[%+v] of message[%s] to Jira Service Management: %s", result, messageId, err)
 			} else {
