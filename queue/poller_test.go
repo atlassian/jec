@@ -56,6 +56,108 @@ func mockFetchMessages(messages []*Message, err error) func(r *retryer.Retryer, 
 	}
 }
 
+func TestFetchMessagesHTTPError(t *testing.T) {
+	tests := []struct {
+		name       string
+		statusCode int
+		body       string
+		message    string
+	}{
+		{
+			name:       "incompatible channel",
+			statusCode: http.StatusUnprocessableEntity,
+			body:       `{"message":"IncompatibleChannelException: JEC channel version should be V2!","took":0.002,"requestId":"test-request-id"}`,
+			message:    "IncompatibleChannelException: JEC channel version should be V2!",
+		},
+		{
+			name:       "unauthorized",
+			statusCode: http.StatusUnauthorized,
+			body:       `{"message":"Could not authenticate"}`,
+			message:    "Could not authenticate",
+		},
+		{
+			name:       "malformed JSON",
+			statusCode: http.StatusUnprocessableEntity,
+			body:       `{"message":"IncompatibleChannelException:`,
+			message:    `{"message":"IncompatibleChannelException:`,
+		},
+		{
+			name:       "non-string message",
+			statusCode: http.StatusUnprocessableEntity,
+			body:       `{"message":422}`,
+			message:    `{"message":422}`,
+		},
+		{
+			name:       "empty message",
+			statusCode: http.StatusUnprocessableEntity,
+			body:       `{"message":"","requestId":"test-request-id"}`,
+			message:    `{"message":"","requestId":"test-request-id"}`,
+		},
+		{
+			name:       "missing message",
+			statusCode: http.StatusUnprocessableEntity,
+			body:       `{}`,
+			message:    `{}`,
+		},
+		{
+			name:       "body is not JSON",
+			statusCode: http.StatusBadGateway,
+			body:       `<html>Bad Gateway</html>`,
+			message:    `<html>Bad Gateway</html>`,
+		},
+		{
+			name:       "empty body",
+			statusCode: http.StatusUnprocessableEntity,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			poller := newPollerTest()
+			status := strconv.Itoa(tt.statusCode) + " " + http.StatusText(tt.statusCode)
+			poller.retryer.DoFunc = func(r *retryer.Retryer, request *retryer.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: tt.statusCode,
+					Status:     status,
+					Body:       ioutil.NopCloser(bytes.NewBufferString(tt.body)),
+				}, nil
+			}
+
+			messages, err := poller.fetchMessages()
+			assert.Nil(t, messages)
+			if !assert.Error(t, err) {
+				return
+			}
+			assert.Equal(t, "Failed to fetch messages from channel["+poller.channelId+"], status: "+status+", message: "+tt.message, err.Error())
+		})
+	}
+}
+
+func TestPollLogsMessageOfFetchError(t *testing.T) {
+	poller := newPollerTest()
+	poller.workerPool.(*MockWorkerPool).NumberOfAvailableWorkerFunc = func() int32 {
+		return 1
+	}
+	poller.retryer.DoFunc = func(r *retryer.Retryer, request *retryer.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusUnprocessableEntity,
+			Status:     "422 Unprocessable Entity",
+			Body: ioutil.NopCloser(bytes.NewBufferString(
+				`{"message":"IncompatibleChannelException: JEC channel version should be V2!","requestId":"test-request-id"}`)),
+		}, nil
+	}
+
+	var output bytes.Buffer
+	logger := logrus.StandardLogger()
+	originalOutput := logger.Out
+	defer logger.SetOutput(originalOutput)
+	logger.SetOutput(&output)
+
+	assert.True(t, poller.poll())
+	assert.Contains(t, output.String(), "Poller["+poller.channelId+"] could not fetch messages: Failed to fetch messages from channel["+poller.channelId+"], status: 422 Unprocessable Entity, message: IncompatibleChannelException: JEC channel version should be V2!")
+	assert.NotContains(t, output.String(), "requestId")
+}
+
 func TestStartAndStopPolling(t *testing.T) {
 
 	poller := newPollerTest()
