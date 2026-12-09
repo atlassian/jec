@@ -49,7 +49,7 @@ func TestValidateNewWorkerPool(t *testing.T) {
 
 	assert.Equal(t, int32(minNumberOfWorker), pool.poolConf.MinNumberOfWorker)
 	assert.Equal(t, int32(maxNumberOfWorker), pool.poolConf.MaxNumberOfWorker)
-	assert.Equal(t, int32(queueSize), cap(pool.jobQueue))
+	assert.Equal(t, queueSize, cap(pool.jobQueue))
 	assert.Equal(t, time.Duration(keepAliveTimeInMillis), pool.poolConf.KeepAliveTimeInMillis)
 	assert.Equal(t, time.Duration(monitoringPeriodInMillis), pool.poolConf.MonitoringPeriodInMillis)
 }
@@ -65,7 +65,7 @@ func TestValidateWorkerNumbersNewWorkerPool(t *testing.T) {
 
 	assert.Equal(t, int32(1), pool.poolConf.MinNumberOfWorker)
 	assert.Equal(t, int32(1), pool.poolConf.MaxNumberOfWorker)
-	assert.Equal(t, int32(queueSize), cap(pool.jobQueue))
+	assert.Equal(t, queueSize, cap(pool.jobQueue))
 	assert.Equal(t, time.Duration(keepAliveTimeInMillis), pool.poolConf.KeepAliveTimeInMillis)
 	assert.Equal(t, time.Duration(monitoringPeriodInMillis), pool.poolConf.MonitoringPeriodInMillis)
 }

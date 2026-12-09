@@ -22,6 +22,8 @@ import (
 
 const messagesPath = "/jsm/ops/jec/v2/messages/channel/"
 
+var errChannelNotFound = errors.New("channel does not exist")
+
 type Poller interface {
 	Processor
 	ChannelId() string
@@ -33,6 +35,7 @@ type poller struct {
 	retryer        *retryer.Retryer
 
 	channelId          string
+	channelNotFound    bool
 	conf               *conf.Configuration
 	queueMessageLogrus *logrus.Logger
 	tracker            *messageTracker
@@ -67,6 +70,29 @@ func NewPoller(workerPool worker_pool.WorkerPool,
 
 func (p *poller) ChannelId() string {
 	return p.channelId
+}
+
+// refreshChannel asks for the channel of the API key again and switches to it if it has changed.
+// The poller fetches messages again once the API key has a channel.
+// It is only called from within poll().
+func (p *poller) refreshChannel() {
+
+	authResp, err := authenticate(p.conf, p.retryer)
+	if err != nil {
+		logrus.Warnf("Poller[%s] could not get the current channel of the API key: %s", p.channelId, err.Error())
+		return
+	}
+
+	p.channelNotFound = false
+
+	if authResp.ChannelId != p.channelId {
+		logrus.Infof("Channel of the API key has changed from [%s] to [%s], poller switches to the new channel.", p.channelId, authResp.ChannelId)
+
+		p.channelId = authResp.ChannelId
+
+		// Messages and handles of the old channel mean nothing in the new one.
+		p.tracker.Reset()
+	}
 }
 
 func (p *poller) Start() error {
@@ -120,6 +146,11 @@ func (p *poller) fetchMessages() ([]*Message, error) {
 	}
 	defer response.Body.Close()
 
+	if response.StatusCode == http.StatusNotFound {
+		body, _ := ioutil.ReadAll(response.Body)
+		return nil, errors.Wrapf(errChannelNotFound, "Failed to fetch messages from channel[%s], status: %s, message: %s", p.channelId, response.Status, errorMessage(body))
+	}
+
 	if response.StatusCode != http.StatusOK {
 		body, _ := ioutil.ReadAll(response.Body)
 		return nil, errors.Errorf("Failed to fetch messages from channel[%s], status: %s, message: %s", p.channelId, response.Status, errorMessage(body))
@@ -153,6 +184,12 @@ func errorMessage(body []byte) string {
 
 func (p *poller) poll() (shouldWait bool) {
 
+	// Do not fetch messages from a channel that does not exist, only ask for the channel of the API key.
+	if p.channelNotFound {
+		p.refreshChannel()
+		return true
+	}
+
 	availableWorkerCount := p.workerPool.NumberOfAvailableWorker()
 	if !(availableWorkerCount > 0) {
 		return true
@@ -161,6 +198,9 @@ func (p *poller) poll() (shouldWait bool) {
 	messages, err := p.fetchMessages()
 	if err != nil {
 		logrus.Errorf("Poller[%s] could not fetch messages: %s", p.channelId, err.Error())
+		if errors.Cause(err) == errChannelNotFound {
+			p.channelNotFound = true
+		}
 		return true
 	}
 
@@ -174,7 +214,7 @@ func (p *poller) poll() (shouldWait bool) {
 
 	// Submit messages (with dedup and tracking)
 	for i := 0; i < messageLength; i++ {
-		p.tracker.putIfAbsent(messages[i].Id, messages[i].ReceiptHandle)
+		p.tracker.put(messages[i].Id, messages[i].ReceiptHandle)
 
 		// Skip if already processed (dedup)
 		if p.tracker.IsProcessed(messages[i].Id) {

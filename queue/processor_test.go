@@ -124,7 +124,7 @@ func TestAuthenticate(t *testing.T) {
 		return mockAuthenticateSuccess(r, request)
 	}
 
-	authResp, err := processor.authenticate()
+	authResp, err := authenticate(processor.configuration, processor.retryer)
 
 	assert.Nil(t, err)
 	assert.Equal(t, mockChannelId, authResp.ChannelId)
@@ -136,7 +136,7 @@ func TestAuthenticateError(t *testing.T) {
 	processor := newQueueProcessorTest()
 	processor.retryer.DoFunc = mockAuthenticateError
 
-	_, err := processor.authenticate()
+	_, err := authenticate(processor.configuration, processor.retryer)
 
 	assert.NotNil(t, err)
 	assert.Equal(t, "Test http error has occurred while authenticating.", err.Error())
@@ -149,7 +149,7 @@ func TestAuthenticateRequestError(t *testing.T) {
 		BaseUrl: "invalid",
 	}
 
-	_, err := processor.authenticate()
+	_, err := authenticate(processor.configuration, processor.retryer)
 
 	assert.NotNil(t, err)
 	assert.Contains(t, err.Error(), "unsupported protocol scheme")
