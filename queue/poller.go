@@ -1,34 +1,44 @@
 package queue
 
 import (
-	"github.com/atlassian/jec/conf"
-	"github.com/atlassian/jec/util"
-	"github.com/atlassian/jec/worker_pool"
-	"github.com/aws/aws-sdk-go/service/sqs"
-	"github.com/pkg/errors"
-	"github.com/sirupsen/logrus"
-	"gopkg.in/natefinch/lumberjack.v2"
+	"encoding/json"
+	"fmt"
+	"io/ioutil"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/atlassian/jec/conf"
+	"github.com/atlassian/jec/retryer"
+	"github.com/atlassian/jec/util"
+	"github.com/atlassian/jec/worker_pool"
+	"github.com/pkg/errors"
+	"github.com/sirupsen/logrus"
+	"gopkg.in/natefinch/lumberjack.v2"
 )
+
+const messagesPath = "/jsm/ops/jec/v2/messages/channel/"
+
+var errChannelNotFound = errors.New("channel does not exist")
 
 type Poller interface {
 	Processor
-	RefreshClient(assumeRoleResult AssumeRoleResult) error
-	QueueProvider() SQSProvider
+	ChannelId() string
 }
 
 type poller struct {
 	workerPool     worker_pool.WorkerPool
-	queueProvider  SQSProvider
 	messageHandler MessageHandler
+	retryer        *retryer.Retryer
 
-	ownerId            string
+	channelId          string
+	channelNotFound    bool
 	conf               *conf.Configuration
 	queueMessageLogrus *logrus.Logger
+	tracker            *messageTracker
 
 	isRunning   bool
 	isRunningWg *sync.WaitGroup
@@ -38,18 +48,18 @@ type poller struct {
 }
 
 func NewPoller(workerPool worker_pool.WorkerPool,
-	queueProvider SQSProvider,
 	messageHandler MessageHandler,
 	conf *conf.Configuration,
-	ownerId string) Poller {
+	channelId string) Poller {
 
 	return &poller{
 		workerPool:         workerPool,
-		queueProvider:      queueProvider,
 		messageHandler:     messageHandler,
-		ownerId:            ownerId,
+		retryer:            &retryer.Retryer{},
+		channelId:          channelId,
 		conf:               conf,
-		queueMessageLogrus: newQueueMessageLogrus(queueProvider.Properties().Region()),
+		queueMessageLogrus: newQueueMessageLogrus(channelId),
+		tracker:            newMessageTracker(),
 		isRunning:          false,
 		isRunningWg:        &sync.WaitGroup{},
 		startStopMu:        &sync.Mutex{},
@@ -58,12 +68,31 @@ func NewPoller(workerPool worker_pool.WorkerPool,
 	}
 }
 
-func (p *poller) QueueProvider() SQSProvider {
-	return p.queueProvider
+func (p *poller) ChannelId() string {
+	return p.channelId
 }
 
-func (p *poller) RefreshClient(assumeRoleResult AssumeRoleResult) error {
-	return p.queueProvider.RefreshClient(assumeRoleResult)
+// refreshChannel asks for the channel of the API key again and switches to it if it has changed.
+// The poller fetches messages again once the API key has a channel.
+// It is only called from within poll().
+func (p *poller) refreshChannel() {
+
+	authResp, err := authenticate(p.conf, p.retryer)
+	if err != nil {
+		logrus.Warnf("Poller[%s] could not get the current channel of the API key: %s", p.channelId, err.Error())
+		return
+	}
+
+	p.channelNotFound = false
+
+	if authResp.ChannelId != p.channelId {
+		logrus.Infof("Channel of the API key has changed from [%s] to [%s], poller switches to the new channel.", p.channelId, authResp.ChannelId)
+
+		p.channelId = authResp.ChannelId
+
+		// Messages and handles of the old channel mean nothing in the new one.
+		p.tracker.Reset()
+	}
 }
 
 func (p *poller) Start() error {
@@ -99,78 +128,140 @@ func (p *poller) Stop() error {
 	return nil
 }
 
-func (p *poller) terminateMessageVisibility(messages []*sqs.Message) {
+func (p *poller) fetchMessages() ([]*Message, error) {
 
-	region := p.queueProvider.Properties().Region()
+	url := fmt.Sprintf("%s%s%s", p.conf.BaseUrl, messagesPath, p.channelId)
 
-	for i := 0; i < len(messages); i++ {
-		messageId := *messages[i].MessageId
-
-		err := p.queueProvider.ChangeMessageVisibility(messages[i], 0)
-		if err != nil {
-			logrus.Warnf("Poller[%s] could not terminate visibility of message[%s]: %s.", region, messageId, err.Error())
-			continue
-		}
-
-		logrus.Debugf("Poller[%s] terminated visibility of message[%s].", region, messageId)
+	request, err := retryer.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
 	}
+
+	request.Header.Add("Authorization", "GenieKey "+p.conf.ApiKey)
+	request.Header.Add("X-JEC-Client-Info", UserAgentHeader)
+
+	response, err := p.retryer.Do(request)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+
+	if response.StatusCode == http.StatusNotFound {
+		body, _ := ioutil.ReadAll(response.Body)
+		return nil, errors.Wrapf(errChannelNotFound, "Failed to fetch messages from channel[%s], status: %s, message: %s", p.channelId, response.Status, errorMessage(body))
+	}
+
+	if response.StatusCode != http.StatusOK {
+		body, _ := ioutil.ReadAll(response.Body)
+		return nil, errors.Errorf("Failed to fetch messages from channel[%s], status: %s, message: %s", p.channelId, response.Status, errorMessage(body))
+	}
+
+	body, err := ioutil.ReadAll(response.Body)
+	if err != nil {
+		return nil, err
+	}
+
+	var messageResponse MessageResponse
+	err = json.Unmarshal(body, &messageResponse)
+	if err != nil {
+		return nil, err
+	}
+
+	return messageResponse.Messages, nil
+}
+
+// errorMessage returns the message of an error response of the API.
+// It returns the body as it is if the body does not have a message.
+func errorMessage(body []byte) string {
+	var errorResponse struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(body, &errorResponse) == nil && errorResponse.Message != "" {
+		return errorResponse.Message
+	}
+	return string(body)
 }
 
 func (p *poller) poll() (shouldWait bool) {
+
+	// Do not fetch messages from a channel that does not exist, only ask for the channel of the API key.
+	if p.channelNotFound {
+		p.refreshChannel()
+		return true
+	}
 
 	availableWorkerCount := p.workerPool.NumberOfAvailableWorker()
 	if !(availableWorkerCount > 0) {
 		return true
 	}
 
-	region := p.queueProvider.Properties().Region()
-	maxNumberOfMessages := util.Min(p.conf.PollerConf.MaxNumberOfMessages, int64(availableWorkerCount))
-
-	messages, err := p.queueProvider.ReceiveMessage(maxNumberOfMessages, p.conf.PollerConf.VisibilityTimeoutInSeconds)
-	if err != nil { // todo check wait time according to error / check error
-		logrus.Errorf("Poller[%s] could not receive message: %s", region, err.Error())
+	messages, err := p.fetchMessages()
+	if err != nil {
+		logrus.Errorf("Poller[%s] could not fetch messages: %s", p.channelId, err.Error())
+		if errors.Cause(err) == errChannelNotFound {
+			p.channelNotFound = true
+		}
 		return true
 	}
 
 	messageLength := len(messages)
 	if messageLength == 0 {
-		logrus.Tracef("There is no new message in the queue[%s].", region)
+		logrus.Tracef("There is no new message in channel[%s].", p.channelId)
 		return true
 	}
 
-	logrus.Debugf("Received %d messages from the queue[%s].", messageLength, region)
+	logrus.Debugf("Received %d messages from channel[%s].", messageLength, p.channelId)
 
+	// Submit messages (with dedup and tracking)
 	for i := 0; i < messageLength; i++ {
+		p.tracker.put(messages[i].Id, messages[i].ReceiptHandle)
+
+		// Skip if already processed (dedup)
+		if p.tracker.IsProcessed(messages[i].Id) {
+			logrus.Debugf("Message[%s] already processed, skipping.", messages[i].Id)
+			continue
+		}
 
 		p.queueMessageLogrus.
-			WithField("messageId", *messages[i].MessageId).
-			Info("Message body: ", *messages[i].Body)
+			WithField("id", messages[i].Id).
+			Info("Message body: ", messages[i].Body)
 
 		job := newJob(
-			p.queueProvider,
 			p.messageHandler,
 			*messages[i],
 			p.conf.ApiKey,
 			p.conf.BaseUrl,
-			p.ownerId,
 		)
 
 		isSubmitted, err := p.workerPool.Submit(job)
 		if err != nil {
-			logrus.Debugf("Error occurred while submitting, messages will be terminated: %s.", err.Error())
-			p.terminateMessageVisibility(messages[i:])
+			logrus.Debugf("Error occurred while submitting: %s.", err.Error())
 			return true
 		} else if !isSubmitted {
-			p.terminateMessageVisibility(messages[i : i+1])
+			logrus.Debugf("Job[%s] could not be submitted.", messages[i].Id)
+		} else {
+			// Mark as processed only if successfully submitted
+			p.tracker.MarkProcessed(messages[i].Id)
 		}
 	}
-	return false
+
+	// Check if all messages are processed
+	if p.tracker.AllProcessed() {
+		err := deleteMessages(p.conf.BaseUrl, p.conf.ApiKey, p.channelId, p.retryer, p.tracker.ProcessedEntries())
+		if err != nil {
+			logrus.Errorf("Failed to delete messages from channel[%s]: %s", p.channelId, err.Error())
+		} else {
+			logrus.Debugf("Messages are succesfully deleted.")
+			p.tracker.Reset()
+		}
+	}
+
+	return true
 }
 
 func (p *poller) wait(pollingWaitInterval time.Duration) {
 
-	queueUrl := p.queueProvider.Properties().Url()
-	logrus.Tracef("Poller[%s] will wait %s before next polling", queueUrl, pollingWaitInterval.String())
+	logrus.Tracef("Poller[%s] will wait %s before next polling", p.channelId, pollingWaitInterval.String())
 
 	ticker := time.NewTicker(pollingWaitInterval)
 	defer ticker.Stop()
@@ -178,7 +269,7 @@ func (p *poller) wait(pollingWaitInterval time.Duration) {
 	for {
 		select {
 		case <-p.wakeUp:
-			logrus.Debugf("Poller[%s] has been interrupted while waiting for next polling.", queueUrl)
+			logrus.Debugf("Poller[%s] has been interrupted while waiting for next polling.", p.channelId)
 			return
 		case <-ticker.C:
 			return
@@ -188,32 +279,26 @@ func (p *poller) wait(pollingWaitInterval time.Duration) {
 
 func (p *poller) run() {
 
-	queueUrl := p.queueProvider.Properties().Url()
-	logrus.Infof("Poller[%s] has started to run.", queueUrl)
+	logrus.Infof("Poller[%s] has started to run.", p.channelId)
 
 	pollingWaitInterval := p.conf.PollerConf.PollingWaitIntervalInMillis * time.Millisecond
-	expiredTokenWaitInterval := errorRefreshPeriod
 
 	for {
 		select {
 		case <-p.quit:
-			logrus.Infof("Poller[%s] has stopped to poll.", queueUrl)
+			logrus.Infof("Poller[%s] has stopped to poll.", p.channelId)
 			p.isRunningWg.Done()
 			return
 		default:
-			if p.queueProvider.IsTokenExpired() {
-				region := p.queueProvider.Properties().Region()
-				logrus.Warnf("Security token is expired, poller[%s] skips to receive message.", region)
-				p.wait(expiredTokenWaitInterval)
-			} else if shouldWait := p.poll(); shouldWait {
+			if shouldWait := p.poll(); shouldWait {
 				p.wait(pollingWaitInterval)
 			}
 		}
 	}
 }
 
-func newQueueMessageLogrus(region string) *logrus.Logger {
-	logFilePath := filepath.Join("/var", "log", "jec", "jecQueueMessages-"+region+"-"+strconv.Itoa(os.Getpid())+".log")
+func newQueueMessageLogrus(channelId string) *logrus.Logger {
+	logFilePath := filepath.Join("/var", "log", "jec", "jecQueueMessages-"+channelId+"-"+strconv.Itoa(os.Getpid())+".log")
 	queueMessageLogger := &lumberjack.Logger{
 		Filename:  logFilePath,
 		MaxSize:   3,  // MB
