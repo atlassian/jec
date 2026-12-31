@@ -1,12 +1,13 @@
 package worker_pool
 
 import (
-	"github.com/atlassian/jec/conf"
-	"github.com/pkg/errors"
-	"github.com/sirupsen/logrus"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/atlassian/jec/conf"
+	"github.com/pkg/errors"
+	"github.com/sirupsen/logrus"
 )
 
 const (
@@ -47,8 +48,8 @@ func New(poolConf *conf.PoolConf) WorkerPool {
 		poolConf.MaxNumberOfWorker = maxNumberOfWorker
 	}
 
-	if poolConf.MinNumberOfWorker < 0 {
-		logrus.Infof("Min number of workers cannot be lesser than zero, default value[%d] is set.", minNumberOfWorker)
+	if poolConf.MinNumberOfWorker <= 0 {
+		logrus.Infof("Min number of workers should be greater than zero, default value[%d] is set.", minNumberOfWorker)
 		poolConf.MinNumberOfWorker = minNumberOfWorker
 	}
 
@@ -123,24 +124,19 @@ func (wp *workerPool) Submit(job Job) (isSubmitted bool, err error) {
 
 	logrus.Debugf("Job[%s] is being submitted", job.Id())
 
+	if wp.NumberOfIdleWorker() == 0 && wp.CompareAndIncrementCurrentWorker() {
+		wp.workersWg.Add(1)
+		go func() {
+			worker := newWorker(wp)
+			worker.work(job)
+		}()
+		return true, nil
+	}
+
 	select {
 	case wp.jobQueue <- job:
 		return true, nil
 	default:
-		if wp.poolConf.MaxNumberOfWorker == wp.poolConf.MinNumberOfWorker {
-			return false, nil
-		}
-
-		if wp.CompareAndIncrementCurrentWorker() {
-			wp.workersWg.Add(1)
-			go func() {
-				worker := newWorker(wp)
-				worker.work(job)
-			}()
-			return true, nil
-		}
-
-		logrus.Debugf("Job[%s] could not be submitted", job.Id())
 		return false, nil
 	}
 }
