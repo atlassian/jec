@@ -70,6 +70,60 @@ func TestValidateWorkerNumbersNewWorkerPool(t *testing.T) {
 	assert.Equal(t, time.Duration(monitoringPeriodInMillis), pool.poolConf.MonitoringPeriodInMillis)
 }
 
+func TestDefaultMinimumWorkers(t *testing.T) {
+	pool := New(&conf.PoolConf{}).(*workerPool)
+	assert.Equal(t, int32(4), pool.poolConf.MinNumberOfWorker)
+	if err := pool.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Stop()
+	assert.Equal(t, int32(4), pool.NumberOfCurrentWorker())
+
+	capped := New(&conf.PoolConf{MaxNumberOfWorker: 2}).(*workerPool)
+	assert.Equal(t, int32(2), capped.poolConf.MinNumberOfWorker)
+}
+
+func TestSubmitStartsWorkerBeforeBuffering(t *testing.T) {
+	pool := New(&conf.PoolConf{MinNumberOfWorker: 1, MaxNumberOfWorker: 2, KeepAliveTimeInMillis: 10}).(*workerPool)
+	if err := pool.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Stop()
+
+	for round := 0; round < 2; round++ {
+		release := make(chan struct{})
+		started := make(chan struct{}, 3)
+		job := &MockJob{ExecuteFunc: func() error {
+			started <- struct{}{}
+			<-release
+			return nil
+		}}
+		func() {
+			defer close(release)
+			for i := 0; i < 2; i++ {
+				if ok, err := pool.Submit(job); !ok || err != nil {
+					t.Fatalf("Submit returned (%v, %v)", ok, err)
+				}
+				select {
+				case <-started:
+				case <-time.After(time.Second):
+					t.Fatal("job stalled despite available worker capacity")
+				}
+			}
+			ok, err := pool.Submit(job)
+			assert.NoError(t, err)
+			assert.True(t, ok)
+			assert.Equal(t, int32(2), pool.NumberOfCurrentWorker())
+			assert.Len(t, pool.jobQueue, 1)
+		}()
+		deadline := time.Now().Add(time.Second)
+		for pool.NumberOfCurrentWorker() > 1 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		assert.Equal(t, int32(1), pool.NumberOfCurrentWorker())
+	}
+}
+
 func TestStartPool(t *testing.T) {
 
 	pool := New(testPoolConf).(*workerPool)
